@@ -102,6 +102,7 @@ type
     FReuseSession: PSSL_SESSION;
     function SSLCheck: Boolean;
     procedure SetIOError(err: integer);
+    function WaitIO(err: integer): boolean;
     function SetSslKeys: boolean;
     function Init(server:Boolean): Boolean;
     function DeInit: Boolean;
@@ -649,6 +650,23 @@ begin
   end;
 end;
 
+function TSSLOpenSSL3.WaitIO(err: integer): boolean;
+begin
+  //Called when SSL_read/SSL_write returns SSL_ERROR_WANT_READ or SSL_ERROR_WANT_WRITE.
+  //Result @true = socket is ready, repeat SSL operation.
+  Result := false;
+  //Blocking socket: OpenSSL returns WANT_* only when socket timeout
+  //(SetRecvTimeout/SetSendTimeout) expired. Report it as timeout, do not retry.
+  if not FSocket.NonBlockMode then
+    Exit;
+  //Non-blocking socket: wait for socket (same timeout as for non-SSL send).
+  if err = SSL_ERROR_WANT_READ then
+    Result := FSocket.CanRead(FSocket.NonblockSendTimeout)
+  else
+    if err = SSL_ERROR_WANT_WRITE then
+      Result := FSocket.CanWrite(FSocket.NonblockSendTimeout);
+end;
+
 function TSSLOpenSSL3.SendBuffer(Buffer: TMemory; Len: Integer): Integer;
 var
   err: integer;
@@ -659,7 +677,15 @@ begin
   repeat
     Result := SslWrite(FSsl, Buffer , Len);
     err := SslGetError(FSsl, Result);
-  until (err <> SSL_ERROR_WANT_READ) and (err <> SSL_ERROR_WANT_WRITE);
+  until ((err <> SSL_ERROR_WANT_READ) and (err <> SSL_ERROR_WANT_WRITE))
+    or not WaitIO(err);
+  if (err = SSL_ERROR_WANT_READ) or (err = SSL_ERROR_WANT_WRITE) then
+  begin
+    Result := 0;
+    FLastError := err;
+    FLastErrorDesc := 'SSL timeout';
+  end
+  else
   if err = SSL_ERROR_ZERO_RETURN then
   begin
     Result := 0;
@@ -680,7 +706,15 @@ begin
   repeat
     Result := SslRead(FSsl, Buffer , Len);
     err := SslGetError(FSsl, Result);
-  until (err <> SSL_ERROR_WANT_READ) and (err <> SSL_ERROR_WANT_WRITE);
+  until ((err <> SSL_ERROR_WANT_READ) and (err <> SSL_ERROR_WANT_WRITE))
+    or not WaitIO(err);
+  if (err = SSL_ERROR_WANT_READ) or (err = SSL_ERROR_WANT_WRITE) then
+  begin
+    Result := 0;
+    FLastError := err;
+    FLastErrorDesc := 'SSL timeout';
+  end
+  else
   if err = SSL_ERROR_ZERO_RETURN then
   begin
     Result := 0;
