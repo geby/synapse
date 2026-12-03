@@ -428,7 +428,7 @@ type
   TX509NameOneline = function(a: PX509_NAME; buf: PAnsiChar; size: Integer):PAnsiChar; cdecl;
   TX509GetSubjectName = function(a: PX509):PX509_NAME; cdecl;
   TX509GetIssuerName = function(a: PX509):PX509_NAME; cdecl;
-  TX509NameHash = function(x: PX509_NAME):Cardinal; cdecl;
+  TX509NameHash = function(x: PX509_NAME; libctx: SslPtr; propq: PAnsiChar; ok: PInteger):Cardinal; cdecl;
   TX509Digest = function(data: PX509; _type: PEVP_MD; md: PAnsiChar; len: PInteger):Integer; cdecl;
   TX509print = function(b: PBIO; a: PX509): integer; cdecl;
   TX509SetVersion = function(x: PX509; version: integer): integer; cdecl;
@@ -958,7 +958,7 @@ end;
 function X509NameHash(x: PX509_NAME):Cardinal;
 begin
   if InitSSLInterface and Assigned(_X509NameHash) then
-    Result := _X509NameHash(x)
+    Result := _X509NameHash(x, nil, nil, nil)
   else
     Result := 0;
 end;
@@ -1397,7 +1397,7 @@ begin
         _X509NameOneline := GetProcAddr(SSLUtilHandle, 'X509_NAME_oneline');
         _X509GetSubjectName := GetProcAddr(SSLUtilHandle, 'X509_get_subject_name');
         _X509GetIssuerName := GetProcAddr(SSLUtilHandle, 'X509_get_issuer_name');
-        _X509NameHash := GetProcAddr(SSLUtilHandle, 'X509_NAME_hash');
+        _X509NameHash := GetProcAddr(SSLUtilHandle, 'X509_NAME_hash_ex');
         _X509Digest := GetProcAddr(SSLUtilHandle, 'X509_digest');
         _X509print := GetProcAddr(SSLUtilHandle, 'X509_print');
         _X509SetVersion := GetProcAddr(SSLUtilHandle, 'X509_set_version');
@@ -1434,7 +1434,7 @@ begin
         _i2dX509bio := GetProcAddr(SSLUtilHandle, 'i2d_X509_bio');
         _d2iX509bio := GetProcAddr(SSLUtilHandle, 'd2i_X509_bio'); {pf}
         _PEMReadBioX509 := GetProcAddr(SSLUtilHandle, 'PEM_read_bio_X509'); {pf}
-        _SkX509PopFree := GetProcAddr(SSLUtilHandle, 'SK_X509_POP_FREE'); {pf}
+        _SkX509PopFree := GetProcAddr(SSLUtilHandle, 'OPENSSL_sk_pop_free'); {pf}
         _i2dPrivateKeyBio := GetProcAddr(SSLUtilHandle, 'i2d_PrivateKey_bio');
 
         // 3DES functions
