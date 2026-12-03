@@ -1,5 +1,5 @@
 {==============================================================================|
-| Project : Ararat Synapse                                       | 001.000.004 |
+| Project : Ararat Synapse                                       | 001.000.005 |
 |==============================================================================|
 | Content: SSL support by OpenSSL 3.0                                          |
 |==============================================================================|
@@ -255,6 +255,8 @@ var
   function SslMethodTLS:PSSL_METHOD;
   function SslCtxUsePrivateKey(ctx: PSSL_CTX; pkey: SslPtr):Integer;
   function SslCtxUsePrivateKeyASN1(pk: integer; ctx: PSSL_CTX; d: AnsiString; len: integer):Integer;
+  {:Load private key of any type (RSA, EC, EdDSA...) from ASN1 DER string.}
+  function SslCtxUsePrivateKeyDER(ctx: PSSL_CTX; const d: AnsiString):Integer;
 //  function SslCtxUsePrivateKeyFile(ctx: PSSL_CTX; const _file: PChar; _type: Integer):Integer;
   function SslCtxUsePrivateKeyFile(ctx: PSSL_CTX; const _file: AnsiString; _type: Integer):Integer;
   function SslCtxUseCertificate(ctx: PSSL_CTX; x: SslPtr):Integer;
@@ -458,6 +460,7 @@ type
   Td2iPKCS12bio = function(b:PBIO; Pkcs12: SslPtr): SslPtr; cdecl;
   TPKCS12parse = function(p12: SslPtr; pass: PAnsiChar; var pkey, cert, ca: SslPtr): integer; cdecl;
   TPKCS12free = procedure(p12: SslPtr); cdecl;
+  Td2iPrivateKeyBio = function(b: PBIO; a: SslPtr): EVP_PKEY; cdecl;
   TRsaGenerateKey = function(bits, e: integer; callback: PFunction; cb_arg: SslPtr): PRSA; cdecl;
   TAsn1UtctimeNew = function: PASN1_UTCTIME; cdecl;
   TAsn1UtctimeFree = procedure(a: PASN1_UTCTIME); cdecl;
@@ -560,6 +563,7 @@ var
   _d2iPKCS12bio: Td2iPKCS12bio = nil;
   _PKCS12parse: TPKCS12parse = nil;
   _PKCS12free: TPKCS12free = nil;
+  _d2iPrivateKeyBio: Td2iPrivateKeyBio = nil;
   _RsaGenerateKey: TRsaGenerateKey = nil;
   _Asn1UtctimeNew: TAsn1UtctimeNew = nil;
   _Asn1UtctimeFree: TAsn1UtctimeFree = nil;
@@ -642,6 +646,31 @@ begin
     Result := _SslCtxUsePrivateKeyASN1(pk, ctx, Sslptr(d), len)
   else
     Result := 0;
+end;
+
+function SslCtxUsePrivateKeyDER(ctx: PSSL_CTX; const d: AnsiString):Integer;
+var
+  b: PBIO;
+  pk: EVP_PKEY;
+begin
+  Result := 0;
+  if (d = '') or not (InitSSLInterface and Assigned(_d2iPrivateKeyBio)) then
+    Exit;
+  b := BioNew(BioSMem);
+  if b = nil then
+    Exit;
+  try
+    BioWrite(b, d, Length(d));
+    pk := _d2iPrivateKeyBio(b, nil); //autodetect key type
+    if pk <> nil then
+    try
+      Result := SslCtxUsePrivateKey(ctx, pk); //context holds own reference
+    finally
+      EvpPkeyFree(pk);
+    end;
+  finally
+    BioFreeAll(b);
+  end;
 end;
 
 //function SslCtxUsePrivateKeyFile(ctx: PSSL_CTX; const _file: PChar; _type: Integer):Integer;
@@ -1349,9 +1378,8 @@ begin
         _SslMethodTLS := GetProcAddr(SSLLibHandle, 'TLS_method');
         _SslCtxUsePrivateKey := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_PrivateKey');
         _SslCtxUsePrivateKeyASN1 := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_PrivateKey_ASN1');
-        //use SSL_CTX_use_RSAPrivateKey_file instead SSL_CTX_use_PrivateKey_file,
-        //because SSL_CTX_use_PrivateKey_file not support DER format. :-O
-        _SslCtxUsePrivateKeyFile := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_RSAPrivateKey_file');
+        //SSL_CTX_use_PrivateKey_file supports PEM and DER and all key types (RSA, EC, EdDSA...)
+        _SslCtxUsePrivateKeyFile := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_PrivateKey_file');
         _SslCtxUseCertificate := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_certificate');
         _SslCtxUseCertificateASN1 := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_certificate_ASN1');
         _SslCtxUseCertificateFile := GetProcAddr(SSLLibHandle, 'SSL_CTX_use_certificate_file');
@@ -1426,6 +1454,7 @@ begin
         _d2iPKCS12bio := GetProcAddr(SSLUtilHandle, 'd2i_PKCS12_bio');
         _PKCS12parse := GetProcAddr(SSLUtilHandle, 'PKCS12_parse');
         _PKCS12free := GetProcAddr(SSLUtilHandle, 'PKCS12_free');
+        _d2iPrivateKeyBio := GetProcAddr(SSLUtilHandle, 'd2i_PrivateKey_bio');
         _RsaGenerateKey := GetProcAddr(SSLUtilHandle, 'RSA_generate_key');
         _Asn1UtctimeNew := GetProcAddr(SSLUtilHandle, 'ASN1_UTCTIME_new');
         _Asn1UtctimeFree := GetProcAddr(SSLUtilHandle, 'ASN1_UTCTIME_free');
@@ -1561,6 +1590,7 @@ begin
     _d2iPKCS12bio := nil;
     _PKCS12parse := nil;
     _PKCS12free := nil;
+    _d2iPrivateKeyBio := nil;
     _RsaGenerateKey := nil;
     _Asn1UtctimeNew := nil;
     _Asn1UtctimeFree := nil;
