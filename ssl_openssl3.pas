@@ -101,6 +101,7 @@ type
     Fctx: PSSL_CTX;
     FReuseSession: PSSL_SESSION;
     function SSLCheck: Boolean;
+    procedure SetIOError(err: integer);
     function SetSslKeys: boolean;
     function Init(server:Boolean): Boolean;
     function DeInit: Boolean;
@@ -461,6 +462,10 @@ begin
           SslCtxCtrl(Fctx, SSL_CTRL_SET_MAX_PROTO_VERSION, TLS1_3_VERSION, nil);
         end;
     end;
+    //peer closing connection without TLS close_notify is reported as regular EOF,
+    //same as closing of plain TCP socket. Protocols
+    //with own message framing still detect truncated data.
+    SslCtxSetOptions(Fctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
     s := FCiphers;
     SslCtxSetCipherList(Fctx, s);
     if FVerifyCert then
@@ -627,12 +632,30 @@ begin
   Result := True;
 end;
 
+procedure TSSLOpenSSL3.SetIOError(err: integer);
+var
+  e: integer;
+  s: AnsiString;
+begin
+  //keep SSL_get_error code in LastError (as before), add description from OpenSSL error queue
+  FLastError := err;
+  e := ErrGetError;
+  ErrClearError;
+  if e <> 0 then
+  begin
+    s := StringOfChar(#0, 256);
+    ErrErrorString(e, s, Length(s));
+    FLastErrorDesc := s;
+  end;
+end;
+
 function TSSLOpenSSL3.SendBuffer(Buffer: TMemory; Len: Integer): Integer;
 var
   err: integer;
 begin
   FLastError := 0;
   FLastErrorDesc := '';
+  ErrClearError; //OpenSSL requires empty error queue before SSL_get_error
   repeat
     Result := SslWrite(FSsl, Buffer , Len);
     err := SslGetError(FSsl, Result);
@@ -644,7 +667,7 @@ begin
   end
   else
     if (err <> 0) then
-      FLastError := err;
+      SetIOError(err);
 end;
 
 function TSSLOpenSSL3.RecvBuffer(Buffer: TMemory; Len: Integer): Integer;
@@ -653,6 +676,7 @@ var
 begin
   FLastError := 0;
   FLastErrorDesc := '';
+  ErrClearError; //OpenSSL requires empty error queue before SSL_get_error
   repeat
     Result := SslRead(FSsl, Buffer , Len);
     err := SslGetError(FSsl, Result);
@@ -664,7 +688,7 @@ begin
   end
   else
     if (err <> 0) then
-      FLastError := err;
+      SetIOError(err);
 end;
 
 function TSSLOpenSSL3.WaitingData: Integer;

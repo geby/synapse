@@ -178,6 +178,7 @@ const
   SSL_OP_NO_SSLv3 = $02000000;
   SSL_OP_NO_TLSv1 = $04000000;
   SSL_OP_ALL = $000FFFFF;
+  SSL_OP_IGNORE_UNEXPECTED_EOF = $00000080; //OpenSSL 3.0+
   SSL_VERIFY_NONE = $00;
   SSL_VERIFY_PEER = $01;
 
@@ -271,6 +272,7 @@ var
   function SslCtxLoadVerifyLocations(ctx: PSSL_CTX; const CAfile: AnsiString; const CApath: AnsiString):Integer;
   function SslCtxSetDefaultVerifyPaths(ctx: PSSL_CTX): Integer;
   function SslCtxCtrl(ctx: PSSL_CTX; cmd: integer; larg: integer; parg: SslPtr): integer;
+  function SslCtxSetOptions(ctx: PSSL_CTX; op: Int64): Int64;
   function SslNew(ctx: PSSL_CTX):PSSL;
   procedure SslFree(ssl: PSSL);
   function SslAccept(ssl: PSSL):Integer;
@@ -391,6 +393,7 @@ type
   TSslCtxLoadVerifyLocations = function(ctx: PSSL_CTX; const CAfile: PAnsiChar; const CApath: PAnsiChar):Integer; cdecl;
   TSslCtxSetDefaultVerifyPaths = function (ctx: PSSL_CTX): Integer; cdecl;
   TSslCtxCtrl = function(ctx: PSSL_CTX; cmd: integer; larg: integer; parg: SslPtr): integer; cdecl;
+  TSslCtxSetOptions = function(ctx: PSSL_CTX; op: Int64): Int64; cdecl;
   TSslNew = function(ctx: PSSL_CTX):PSSL; cdecl;
   TSslFree = procedure(ssl: PSSL); cdecl;
   TSslAccept = function(ssl: PSSL):Integer; cdecl;
@@ -498,6 +501,7 @@ var
   _SslCtxLoadVerifyLocations: TSslCtxLoadVerifyLocations = nil;
   _SslCtxSetDefaultVerifyPaths: TSslCtxSetDefaultVerifyPaths = nil;
   _SslCtxCtrl: TSslCtxCtrl = nil;
+  _SslCtxSetOptions: TSslCtxSetOptions = nil;
   _SslNew: TSslNew = nil;
   _SslFree: TSslFree = nil;
   _SslAccept: TSslAccept = nil;
@@ -750,6 +754,14 @@ begin
       Result := _SslCtxSetDefaultVerifyPaths(ctx)
     else
       Result := 0;
+end;
+
+function SslCtxSetOptions(ctx: PSSL_CTX; op: Int64): Int64;
+begin
+  if InitSSLInterface and Assigned(_SslCtxSetOptions) then
+    Result := _SslCtxSetOptions(ctx, op)
+  else
+    Result := 0;
 end;
 
 function SslCtxCtrl(ctx: PSSL_CTX; cmd: integer; larg: integer; parg: SslPtr): integer;
@@ -1390,6 +1402,7 @@ begin
         _SslCtxLoadVerifyLocations := GetProcAddr(SSLLibHandle, 'SSL_CTX_load_verify_locations');
         _SslCtxSetDefaultVerifyPaths := GetProcAddr(SSLLibHandle, 'SSL_CTX_set_default_verify_paths');
         _SslCtxCtrl := GetProcAddr(SSLLibHandle, 'SSL_CTX_ctrl');
+        _SslCtxSetOptions := GetProcAddr(SSLLibHandle, 'SSL_CTX_set_options');
         _SslNew := GetProcAddr(SSLLibHandle, 'SSL_new');
         _SslFree := GetProcAddr(SSLLibHandle, 'SSL_free');
         _SslAccept := GetProcAddr(SSLLibHandle, 'SSL_accept');
@@ -1534,6 +1547,7 @@ begin
     _SslCtxSetDefaultPasswdCbUserdata := nil;
     _SslCtxLoadVerifyLocations := nil;
     _SslCtxCtrl := nil;
+    _SslCtxSetOptions := nil;
     _SslNew := nil;
     _SslFree := nil;
     _SslAccept := nil;
