@@ -119,6 +119,11 @@ type
     { TCP connection closed by peer (recv returned 0 or error).
       FEOF is raised only after all received data are decrypted and drained. }
     FPeerClosed   : Boolean;
+    { True for server-side context (AcceptSecurityContext) }
+    FIsServer     : Boolean;
+    { Target name (SNI) used for the client context, needed again for
+      post-handshake messages / renegotiation }
+    FTargetName   : WideString;
 
     { Server certificate context loaded from the PFX file }
     FServerCert       : PCCERT_CONTEXT;
@@ -145,6 +150,18 @@ type
     function  LoadClientCert: Boolean;
     { Free FClientCert and FClientCertStore }
     procedure FreeClientCert;
+
+    { Acquire FCredHandle. Tries SCH_CREDENTIALS first (Windows 10 1809+,
+      allows TLS 1.3, system default protocols), falls back to SCHANNEL_CRED
+      with Protocols as enabled protocol mask on older Windows. }
+    function  AcquireCreds(CredUse: ULONG; Cert: PCCERT_CONTEXT;
+      Flags: DWORD; Protocols: DWORD): Boolean;
+    { Process post-handshake message(s) or renegotiation after DecryptMessage
+      returned SEC_I_RENEGOTIATE (e.g. TLS 1.3 NewSessionTicket, KeyUpdate).
+      Input is FRawBuf (starts with SECBUFFER_EXTRA from DecryptMessage). }
+    function  DoPostHandshake: Boolean;
+    { Query stream sizes and connection info after (re)handshake }
+    function  QueryContextInfo: Boolean;
 
     { Send all bytes in Data through the raw (unencrypted) socket }
     function  SendRaw(const Data: AnsiString): Boolean;
@@ -496,9 +513,160 @@ begin
   else Result := PWideChar(s);
 end;
 
+function TSSLSChannel.AcquireCreds(CredUse: ULONG; Cert: PCCERT_CONTEXT;
+  Flags: DWORD; Protocols: DWORD): Boolean;
+var
+  NewCred : TSCH_CREDENTIALS;
+  OldCred : TSCHANNEL_CRED;
+  CertPtr : PCCERT_CONTEXT;
+  ts      : TTimeStamp;
+  Status  : SECURITY_STATUS;
+begin
+  Result := False;
+  CertPtr := Cert;
+
+  { Windows 10 1809+: SCH_CREDENTIALS. No TLS_PARAMETERS = system default
+    protocols and ciphers (TLS 1.3 is used where Windows supports it). }
+  FillChar(NewCred, SizeOf(NewCred), 0);
+  NewCred.dwVersion := SCH_CREDENTIALS_VERSION;
+  NewCred.dwFlags   := Flags;
+  if Assigned(CertPtr) then begin
+    NewCred.cCreds := 1;
+    NewCred.paCred := @CertPtr;
+  end;
+  { AcquireCredentialsHandle – always use W variant directly;
+    the package name string must be wide on all Delphi versions }
+  Status := SChannel_AcquireCredentialsHandleW(
+    nil, UNISP_NAME_W, CredUse,
+    nil, @NewCred, nil, nil, @FCredHandle, @ts);
+
+  if Status <> SEC_E_OK then begin
+    { Older Windows does not know SCH_CREDENTIALS: use SCHANNEL_CRED }
+    FillChar(OldCred, SizeOf(OldCred), 0);
+    OldCred.dwVersion := SCHANNEL_CRED_VERSION;
+    OldCred.grbitEnabledProtocols := Protocols;
+    OldCred.dwFlags := Flags;
+    if Assigned(CertPtr) then begin
+      OldCred.cCreds := 1;
+      OldCred.paCred := @CertPtr;
+    end;
+    Status := SChannel_AcquireCredentialsHandleW(
+      nil, UNISP_NAME_W, CredUse,
+      nil, @OldCred, nil, nil, @FCredHandle, @ts);
+    if CheckSSPI(Status) then Exit;
+  end;
+  FCredValid := True;
+  Result := True;
+end;
+
+function TSSLSChannel.QueryContextInfo: Boolean;
+var
+  Status : SECURITY_STATUS;
+begin
+  Result := False;
+  { Query stream framing sizes needed by EncryptAndSend }
+  Status := SChannel_QueryContextAttributes(
+    @FCtxtHandle, SECPKG_ATTR_STREAM_SIZES, @FStreamSizes);
+  if CheckSSPI(Status) then Exit;
+  FSizesValid := True;
+
+  { Cache connection info }
+  FConnInfoValid := SChannel_QueryContextAttributes(
+    @FCtxtHandle, SECPKG_ATTR_CONNECTION_INFO, @FConnInfo) = SEC_E_OK;
+  if not FConnInfoValid then
+    FKeyInfoValid := SChannel_QueryContextAttributes(
+      @FCtxtHandle, SECPKG_ATTR_KEY_INFO, @FKeyInfo) = SEC_E_OK;
+  Result := True;
+end;
+
+function TSSLSChannel.DoPostHandshake: Boolean;
+{ Called after DecryptMessage returned SEC_I_RENEGOTIATE. FRawBuf starts with
+  the SECBUFFER_EXTRA data returned by DecryptMessage. They are passed as
+  SECBUFFER_TOKEN to InitializeSecurityContext / AcceptSecurityContext with the
+  existing context (Microsoft docs: "Recognizing a Request to Renegotiate").
+  TLS 1.3 post-handshake messages (NewSessionTicket, KeyUpdate) usually finish
+  in one call with SEC_E_OK; TLS <= 1.2 renegotiation may need more rounds. }
+var
+  ts        : TTimeStamp;
+  Status    : SECURITY_STATUS;
+  InBufs    : array[0..1] of TSecBuffer;
+  OutBufs   : array[0..0] of TSecBuffer;
+  InDesc    : TSecBufferDesc;
+  OutDesc   : TSecBufferDesc;
+  CtxAttr   : ULONG;
+  Token     : AnsiString;
+begin
+  Result := False;
+  repeat
+    InBufs[0].BufferType := SECBUFFER_TOKEN;
+    InBufs[0].cbBuffer   := Length(FRawBuf);
+    InBufs[0].pvBuffer   := PAnsiChar(FRawBuf);
+    InBufs[1].BufferType := SECBUFFER_EMPTY;
+    InBufs[1].cbBuffer   := 0;
+    InBufs[1].pvBuffer   := nil;
+    InDesc.ulVersion := SECBUFFER_VERSION;
+    InDesc.cBuffers  := 2;
+    InDesc.pBuffers  := @InBufs[0];
+
+    OutBufs[0].BufferType := SECBUFFER_TOKEN;
+    OutBufs[0].cbBuffer   := 0;
+    OutBufs[0].pvBuffer   := nil;
+    OutDesc.ulVersion := SECBUFFER_VERSION;
+    OutDesc.cBuffers  := 1;
+    OutDesc.pBuffers  := @OutBufs[0];
+
+    if FIsServer then
+      Status := SChannel_AcceptSecurityContext(
+        @FCredHandle, @FCtxtHandle, @InDesc,
+        ASC_REQ_SEQUENCE_DETECT or ASC_REQ_REPLAY_DETECT or
+        ASC_REQ_CONFIDENTIALITY or ASC_REQ_EXTENDED_ERROR or
+        ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_STREAM,
+        0, @FCtxtHandle, @OutDesc, @CtxAttr, @ts)
+    else
+      Status := SChannel_InitializeSecurityContextW(
+        @FCredHandle, @FCtxtHandle,
+        PWideCharOrNil(FTargetName),
+        ISC_REQ_SEQUENCE_DETECT or ISC_REQ_REPLAY_DETECT or
+        ISC_REQ_CONFIDENTIALITY or ISC_REQ_EXTENDED_ERROR or
+        ISC_REQ_ALLOCATE_MEMORY or ISC_REQ_STREAM,
+        0, 0, @InDesc, 0,
+        @FCtxtHandle, @OutDesc, @CtxAttr, @ts);
+
+    { Unconsumed bytes (next records, maybe application data) stay in FRawBuf }
+    if Status <> SEC_E_INCOMPLETE_MESSAGE then
+      if InBufs[1].BufferType = SECBUFFER_EXTRA then
+        FRawBuf := Copy(FRawBuf,
+                        Length(FRawBuf) - Integer(InBufs[1].cbBuffer) + 1,
+                        InBufs[1].cbBuffer)
+      else
+        FRawBuf := '';
+
+    if (OutBufs[0].cbBuffer > 0) and Assigned(OutBufs[0].pvBuffer) then begin
+      SetString(Token, PAnsiChar(OutBufs[0].pvBuffer), OutBufs[0].cbBuffer);
+      SChannel_FreeContextBuffer(OutBufs[0].pvBuffer);
+      OutBufs[0].pvBuffer := nil;
+      if not SendRaw(Token) then Exit;
+    end;
+
+    if Status = SEC_E_INCOMPLETE_MESSAGE then begin
+      if not ReadRaw(HANDSHAKE_TIMEOUT_MS) then Exit;
+      Continue;
+    end;
+
+    if CheckSSPI(Status) then Exit;
+
+    if Status = SEC_I_CONTINUE_NEEDED then
+      if (FRawBuf = '') and not ReadRaw(HANDSHAKE_TIMEOUT_MS) then Exit;
+
+  until Status = SEC_E_OK;
+
+  { Renegotiation may change sizes / cipher }
+  Result := QueryContextInfo;
+end;
+
 function TSSLSChannel.DoClientHandshake: Boolean;
 var
-  Cred      : TSCHANNEL_CRED;
+  CredFlags : DWORD;
   ts        : TTimeStamp;
   Status    : SECURITY_STATUS;
   InBufs    : array[0..1] of TSecBuffer;
@@ -512,18 +680,13 @@ var
 begin
   Result := False;
 
-  { Build SChannel credential }
-  FillChar(Cred, SizeOf(Cred), 0);
-  Cred.dwVersion := SCHANNEL_CRED_VERSION;
-  Cred.grbitEnabledProtocols :=
-    SP_PROT_TLS1_CLIENT   or SP_PROT_TLS1_1_CLIENT or
-    SP_PROT_TLS1_2_CLIENT or SP_PROT_TLS1_3_CLIENT;
+  FIsServer := False;
 
   if FVerifyCert then
-    Cred.dwFlags := SCH_CRED_AUTO_CRED_VALIDATION
+    CredFlags := SCH_CRED_AUTO_CRED_VALIDATION
   else
-    Cred.dwFlags := SCH_CRED_MANUAL_CRED_VALIDATION or
-                    SCH_CRED_NO_SERVERNAME_CHECK;
+    CredFlags := SCH_CRED_MANUAL_CRED_VALIDATION or
+                 SCH_CRED_NO_SERVERNAME_CHECK;
 
   { Optionally attach a client certificate for mutual TLS.
     LoadClientCert returns False (and leaves FClientCert=nil) when no
@@ -532,18 +695,10 @@ begin
      (FPFXFile <> '')         or (FPFX <> '') then
     LoadClientCert;  { failure is non-fatal for client-side handshake }
 
-  if Assigned(FClientCert) then begin
-    Cred.cCreds := 1;
-    Cred.paCred := @FClientCert;
-  end;
-
-  { AcquireCredentialsHandle – always use W variant directly;
-    the package name string must be wide on all Delphi versions }
-  Status := SChannel_AcquireCredentialsHandleW(
-    nil, UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
-    nil, @Cred, nil, nil, @FCredHandle, @ts);
-  if CheckSSPI(Status) then Exit;
-  FCredValid := True;
+  if not AcquireCreds(SECPKG_CRED_OUTBOUND, FClientCert, CredFlags,
+    SP_PROT_TLS1_CLIENT   or SP_PROT_TLS1_1_CLIENT or
+    SP_PROT_TLS1_2_CLIENT or SP_PROT_TLS1_3_CLIENT) then
+    Exit;
 
   { SNI / target name:
       SNIHost set   → send that name in the TLS SNI extension
@@ -555,6 +710,7 @@ begin
     WTarget := WideString(SNIHost)
   else
     WTarget := '';   { empty = no SNI }
+  FTargetName := WTarget;
 
   FirstCall := True;
 
@@ -637,18 +793,7 @@ begin
 
   until Status = SEC_E_OK;
 
-  { Query stream framing sizes needed by EncryptAndSend }
-  Status := SChannel_QueryContextAttributes(
-    @FCtxtHandle, SECPKG_ATTR_STREAM_SIZES, @FStreamSizes);
-  if CheckSSPI(Status) then Exit;
-  FSizesValid := True;
-
-  { Cache connection info immediately after handshake }
-  FConnInfoValid := SChannel_QueryContextAttributes(
-    @FCtxtHandle, SECPKG_ATTR_CONNECTION_INFO, @FConnInfo) = SEC_E_OK;
-  if not FConnInfoValid then
-    FKeyInfoValid := SChannel_QueryContextAttributes(
-      @FCtxtHandle, SECPKG_ATTR_KEY_INFO, @FKeyInfo) = SEC_E_OK;
+  if not QueryContextInfo then Exit;
 
   FEOF        := False;
   FSSLEnabled := True;
@@ -661,7 +806,6 @@ end;
 
 function TSSLSChannel.DoServerHandshake: Boolean;
 var
-  Cred      : TSCHANNEL_CRED;
   ts        : TTimeStamp;
   Status    : SECURITY_STATUS;
   InBufs    : array[0..1] of TSecBuffer;
@@ -677,20 +821,11 @@ begin
   if not Assigned(FServerCert) then
     if not LoadServerCertFromPFX then Exit;
 
-  FillChar(Cred, SizeOf(Cred), 0);
-  Cred.dwVersion := SCHANNEL_CRED_VERSION;
-  Cred.cCreds    := 1;
-  Cred.paCred    := @FServerCert;
-  Cred.grbitEnabledProtocols :=
+  FIsServer := True;
+  if not AcquireCreds(SECPKG_CRED_INBOUND, FServerCert, SCH_CRED_NO_DEFAULT_CREDS,
     SP_PROT_TLS1_SERVER   or SP_PROT_TLS1_1_SERVER or
-    SP_PROT_TLS1_2_SERVER or SP_PROT_TLS1_3_SERVER;
-  Cred.dwFlags := SCH_CRED_NO_DEFAULT_CREDS;
-
-  Status := SChannel_AcquireCredentialsHandleW(
-    nil, UNISP_NAME_W, SECPKG_CRED_INBOUND,
-    nil, @Cred, nil, nil, @FCredHandle, @ts);
-  if CheckSSPI(Status) then Exit;
-  FCredValid := True;
+    SP_PROT_TLS1_2_SERVER or SP_PROT_TLS1_3_SERVER) then
+    Exit;
 
   { Read the initial ClientHello }
   if not ReadRaw(HANDSHAKE_TIMEOUT_MS) then Exit;
@@ -766,17 +901,7 @@ begin
 
   until Status = SEC_E_OK;
 
-  Status := SChannel_QueryContextAttributes(
-    @FCtxtHandle, SECPKG_ATTR_STREAM_SIZES, @FStreamSizes);
-  if CheckSSPI(Status) then Exit;
-  FSizesValid := True;
-
-  { Cache connection info immediately after handshake }
-  FConnInfoValid := SChannel_QueryContextAttributes(
-    @FCtxtHandle, SECPKG_ATTR_CONNECTION_INFO, @FConnInfo) = SEC_E_OK;
-  if not FConnInfoValid then
-    FKeyInfoValid := SChannel_QueryContextAttributes(
-      @FCtxtHandle, SECPKG_ATTR_KEY_INFO, @FKeyInfo) = SEC_E_OK;
+  if not QueryContextInfo then Exit;
 
   FEOF        := False;
   FSSLEnabled := True;
@@ -888,15 +1013,10 @@ begin
     if Status = SEC_E_INCOMPLETE_MESSAGE then
       Break;  { need more bytes from the socket }
 
-    if (Status <> SEC_E_OK) and (Status <> SEC_I_CONTEXT_EXPIRED) then begin
-      { Fatal decryption error. SEC_I_RENEGOTIATE is handled as fatal too:
-        renegotiation (or TLS 1.3 post-handshake message) is not supported. }
-      if Status = SEC_I_RENEGOTIATE then begin
-        FLastError     := Integer(Status);
-        FLastErrorDesc := 'SChannel: TLS renegotiation is not supported';
-      end
-      else
-        CheckSSPI(Status);
+    if (Status <> SEC_E_OK) and (Status <> SEC_I_CONTEXT_EXPIRED) and
+       (Status <> SEC_I_RENEGOTIATE) then begin
+      { Fatal decryption error }
+      CheckSSPI(Status);
       FSessionClosed := True;
       Done := Length(FRawBuf);
       Break;
@@ -921,6 +1041,22 @@ begin
       { Peer sent TLS close_notify }
       FSessionClosed := True;
       Break;
+    end;
+
+    if Status = SEC_I_RENEGOTIATE then begin
+      { TLS 1.3 post-handshake message (NewSessionTicket, KeyUpdate) or
+        TLS <= 1.2 renegotiation: pass SECBUFFER_EXTRA to ISC/ASC }
+      Delete(FRawBuf, 1, Done);
+      Done := 0;
+      if not DoPostHandshake then begin
+        if FLastError = 0 then begin
+          FLastError     := Integer(SEC_I_RENEGOTIATE);
+          FLastErrorDesc := 'SChannel: post-handshake message processing failed';
+        end;
+        FSessionClosed := True;
+        Done := Length(FRawBuf);
+        Break;
+      end;
     end;
   end;
 
