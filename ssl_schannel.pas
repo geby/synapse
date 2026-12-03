@@ -85,6 +85,20 @@ uses
   ssl_schannel_lib;
 
 type
+  {:@exclude Reference-counted SChannel credentials handle. Shared between
+    connections (TSSLSChannel.Assign), because SChannel resumes a TLS session
+    from its session cache only for the same credentials handle and the same
+    target name (e.g. FTPS data connection reusing the control session).}
+  TSChannelCredRef = class
+  private
+    FRefCount: Integer;
+  public
+    Handle: TCredHandle;
+    constructor Create(const AHandle: TCredHandle);
+    function  AddRef: TSChannelCredRef;
+    procedure Release;
+  end;
+
   {:@abstract(SSL plugin class implementing TCustomSSL via Windows SChannel.)
     An instance is created automatically for each TTCPBlockSocket when this
     unit is in the uses clause.  You do not need to instantiate it yourself.}
@@ -94,6 +108,11 @@ type
     FCtxtHandle   : TCtxtHandle;
     FCredValid    : Boolean;
     FCtxtValid    : Boolean;
+    { Owner of FCredHandle (reference counted, may be shared) }
+    FCredRef      : TSChannelCredRef;
+    { Credentials taken over by Assign from another connection, used by the
+      next client handshake to resume the TLS session }
+    FReuseCred    : TSChannelCredRef;
     FStreamSizes  : TSecPkgContext_StreamSizes;
     FSizesValid   : Boolean;
 
@@ -202,6 +221,11 @@ type
 
     constructor Create(const Value: TTCPBlockSocket); override;
     destructor  Destroy; override;
+    {:Copies settings. When Value is an established SChannel client connection,
+      its credentials are shared, so the next Connect resumes the same TLS
+      session (needed by FTPS servers requiring session reuse on data
+      connections). Resumption needs the same SNIHost (target name).}
+    procedure Assign(const Value: TCustomSSL); override;
 
     {:Returns the library version string ("Windows SChannel").}
     function LibVersion  : String;  override;
@@ -253,7 +277,11 @@ begin
     FCtxtValid := False;
   end;
   if FCredValid then begin
-    SChannel_FreeCredentialsHandle(@FCredHandle);
+    if Assigned(FCredRef) then
+      FCredRef.Release   { frees the handle when no other connection uses it }
+    else
+      SChannel_FreeCredentialsHandle(@FCredHandle);
+    FCredRef   := nil;
     FCredValid := False;
   end;
   FSizesValid    := False;
@@ -555,6 +583,7 @@ begin
       nil, @OldCred, nil, nil, @FCredHandle, @ts);
     if CheckSSPI(Status) then Exit;
   end;
+  FCredRef   := TSChannelCredRef.Create(FCredHandle);
   FCredValid := True;
   Result := True;
 end;
@@ -688,6 +717,16 @@ begin
     CredFlags := SCH_CRED_MANUAL_CRED_VALIDATION or
                  SCH_CRED_NO_SERVERNAME_CHECK;
 
+  if Assigned(FReuseCred) then begin
+    { Credentials shared from another connection (Assign): SChannel finds
+      the session in its cache (same credentials + same target name) and
+      resumes it. Client certificate is already part of these credentials. }
+    FCredRef    := FReuseCred;
+    FReuseCred  := nil;
+    FCredHandle := FCredRef.Handle;
+    FCredValid  := True;
+  end else begin
+
   { Optionally attach a client certificate for mutual TLS.
     LoadClientCert returns False (and leaves FClientCert=nil) when no
     client certificate is configured – that is perfectly normal for plain TLS. }
@@ -699,6 +738,8 @@ begin
     SP_PROT_TLS1_CLIENT   or SP_PROT_TLS1_1_CLIENT or
     SP_PROT_TLS1_2_CLIENT or SP_PROT_TLS1_3_CLIENT) then
     Exit;
+
+  end;
 
   { SNI / target name:
       SNIHost set   → send that name in the TLS SNI extension
@@ -1023,10 +1064,14 @@ begin
     end;
 
     { Collect plaintext (decrypted in place inside FRawBuf) and find leftover
-      ciphertext. Binary-safe: use Move, NOT AnsiString cast. }
+      ciphertext. Binary-safe: use Move, NOT AnsiString cast.
+      Only SEC_E_OK carries application data. With SEC_I_CONTEXT_EXPIRED
+      (close_notify) the DATA buffer holds the alert record itself and with
+      SEC_I_RENEGOTIATE a handshake message - neither is application data. }
     Done := Length(FRawBuf);
     for i := 0 to 3 do begin
-      if (Bufs[i].BufferType = SECBUFFER_DATA) and (Bufs[i].cbBuffer > 0) then begin
+      if (Status = SEC_E_OK) and
+         (Bufs[i].BufferType = SECBUFFER_DATA) and (Bufs[i].cbBuffer > 0) then begin
         OldLen := Length(FPlainBuf);
         SetLength(FPlainBuf, OldLen + Integer(Bufs[i].cbBuffer));
         Move(Bufs[i].pvBuffer^, FPlainBuf[OldLen + 1], Bufs[i].cbBuffer);
@@ -1074,6 +1119,8 @@ begin
   FDataTimeout := -1;  { block indefinitely, like OpenSSL plugin }
   FCredValid  := False;
   FCtxtValid  := False;
+  FCredRef    := nil;
+  FReuseCred  := nil;
   FSizesValid := False;
   FServerCert      := nil;
   FPFXStore        := nil;
@@ -1093,9 +1140,54 @@ end;
 destructor TSSLSChannel.Destroy;
 begin
   ClearHandles;
+  if Assigned(FReuseCred) then begin
+    FReuseCred.Release;
+    FReuseCred := nil;
+  end;
   FreeServerCert;
   FreeClientCert;
   inherited Destroy;
+end;
+
+procedure TSSLSChannel.Assign(const Value: TCustomSSL);
+var
+  Src: TSSLSChannel;
+begin
+  inherited Assign(Value);
+  if Assigned(FReuseCred) then begin
+    FReuseCred.Release;
+    FReuseCred := nil;
+  end;
+  if Value is TSSLSChannel then begin
+    Src := TSSLSChannel(Value);
+    if Src.FCredValid and Assigned(Src.FCredRef) and not Src.FIsServer then
+      FReuseCred := Src.FCredRef.AddRef;
+  end;
+end;
+
+// ===========================================================================
+// TSChannelCredRef
+// ===========================================================================
+
+constructor TSChannelCredRef.Create(const AHandle: TCredHandle);
+begin
+  inherited Create;
+  Handle    := AHandle;
+  FRefCount := 1;
+end;
+
+function TSChannelCredRef.AddRef: TSChannelCredRef;
+begin
+  InterlockedIncrement(FRefCount);
+  Result := Self;
+end;
+
+procedure TSChannelCredRef.Release;
+begin
+  if InterlockedDecrement(FRefCount) = 0 then begin
+    SChannel_FreeCredentialsHandle(@Handle);
+    Free;
+  end;
 end;
 
 // ===========================================================================
@@ -1162,11 +1254,23 @@ begin
     OutDesc.cBuffers  := 1;
     OutDesc.pBuffers  := @OutBufs[0];
 
-    SChannel_InitializeSecurityContextW(
-      @FCredHandle, @FCtxtHandle, nil,
-      ISC_REQ_ALLOCATE_MEMORY or ISC_REQ_SEQUENCE_DETECT or
-      ISC_REQ_REPLAY_DETECT   or ISC_REQ_CONFIDENTIALITY or ISC_REQ_STREAM,
-      0, 0, nil, 0, @FCtxtHandle, @OutDesc, @CtxAttr, @ts);
+    { Build close_notify: same function, target name and flags as used by
+      the handshake (server context must use AcceptSecurityContext). }
+    if FIsServer then
+      SChannel_AcceptSecurityContext(
+        @FCredHandle, @FCtxtHandle, nil,
+        ASC_REQ_SEQUENCE_DETECT or ASC_REQ_REPLAY_DETECT or
+        ASC_REQ_CONFIDENTIALITY or ASC_REQ_EXTENDED_ERROR or
+        ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_STREAM,
+        0, @FCtxtHandle, @OutDesc, @CtxAttr, @ts)
+    else
+      SChannel_InitializeSecurityContextW(
+        @FCredHandle, @FCtxtHandle,
+        PWideCharOrNil(FTargetName),
+        ISC_REQ_SEQUENCE_DETECT or ISC_REQ_REPLAY_DETECT or
+        ISC_REQ_CONFIDENTIALITY or ISC_REQ_EXTENDED_ERROR or
+        ISC_REQ_ALLOCATE_MEMORY or ISC_REQ_STREAM,
+        0, 0, nil, 0, @FCtxtHandle, @OutDesc, @CtxAttr, @ts);
 
     if (OutBufs[0].cbBuffer > 0) and Assigned(OutBufs[0].pvBuffer) then begin
       SetString(Token, PAnsiChar(OutBufs[0].pvBuffer), OutBufs[0].cbBuffer);
@@ -1241,6 +1345,12 @@ begin
   if Length(FRawBuf) > 0 then
     DecryptAvailable;
   Result := Length(FPlainBuf);
+  { ReadRaw reads ahead, so close_notify (or TCP close) may already be
+    processed while nothing is left in the socket. Report 1 so the caller
+    calls RecvBuffer, which signals EOF, instead of waiting on the socket
+    (the peer may wait for our close_notify, e.g. FTPS data connection). }
+  if (Result = 0) and (FSessionClosed or FPeerClosed) then
+    Result := 1;
 end;
 
 function TSSLSChannel.ImplementsEOF: boolean;
